@@ -32,7 +32,10 @@
 #    3. leer_token()      → consigue el token (la "llave" de la API)
 #    4. leer_previo()     → abre los datos de la vez anterior, por si algo falla
 #    5. bajar()           → para cada serie, pide los datos a la API (usa pedir()
-#                           y url_de())
+#                           y url_de()). Las que fallan se reintentan al final,
+#                           después de esperar 1 y 2 minutos ("segunda vuelta").
+#                           Si una serie llega más vieja que la que ya había, se
+#                           conserva la anterior (protección, ver es_mas_vieja()).
 #    6. escribe indec_datos.js con todo lo bajado
 # ════════════════════════════════════════════════════════════════════════════
 """
@@ -345,6 +348,36 @@ def construya():
 # ════════════════════════════════════════════════════════════════════════════
 #  PROGRAMA PRINCIPAL: el orden en que se hace todo
 # ════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
+#  PROTECCIÓN: NO PUBLICAR UNA SERIE "PARA ATRÁS"
+# ════════════════════════════════════════════════════════════════════════════
+def ultimo_periodo(filas):
+    # Devuelve el mes más reciente de una serie, como número: 202611 = nov-2026.
+    # (Si alguna fila no tiene año o mes, la saltea.)
+    meses = []
+    for f in filas:
+        try:
+            meses.append(int(f["anio"]) * 100 + int(f["mes"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    return max(meses) if meses else 0
+
+
+def es_mas_vieja(nuevas, anteriores):
+    # ¿La serie recién bajada termina en un mes ANTERIOR al de la que ya
+    # teníamos? Eso no debería pasar nunca (el INDEC no "borra" meses). Si pasa,
+    # es casi seguro que agarramos la API a mitad de una recarga, como el
+    # 15/12/2026, cuando el IPC llegó cortado en dic-2025. En ese caso conviene
+    # quedarse con la versión anterior.
+    return ultimo_periodo(nuevas) < ultimo_periodo(anteriores)
+
+
+# Cuánto esperar antes de cada vuelta extra para las series que fallaron
+# (en segundos): 60 = 1 minuto, 120 = 2 minutos. Sirve para cortes cortos de
+# conexión, como el "Temporary failure in name resolution" del 15/12/2026.
+ESPERAS_REINTENTO = [60, 120]
+
+
 def main():
     construya()                                          # paso 1: Construya
     consultas, token = leer_consultas(), leer_token()    # pasos 2 y 3: qué pedir y con qué llave
@@ -352,24 +385,50 @@ def main():
     datasets = dict(previo.get("datasets", {}))          # arranca con lo anterior...
     ahora = int(time.time() * 1000)                      # hora actual (en milisegundos)
     errores = 0
-    # Paso 5: para cada serie (EMAE, Construcción, IPC, ICC)...
-    for c in consultas:
-        try:
-            filas, variante = bajar(c, token)
-            # ...si la bajó bien, reemplaza la versión anterior por la nueva.
-            datasets[c["id"]] = {"filas": filas, "at": ahora}
-            extra = f" (consulta alternativa {variante + 1})" if variante else ""
-            print(f"OK    {c['nombre']}: {len(filas)} filas{extra}")
-        except ErrorToken as e:
-            # Token rechazado: avisa y deja de intentar con el resto.
-            print(f"ERROR {e}. Generá un token nuevo en api.indec.gob.ar.", file=sys.stderr)
-            errores += 1
-            break
-        except Exception as e:  # noqa: BLE001 - se informa y se sigue con las demás series
-            # Otro problema con esta serie: avisa, conserva la versión anterior
-            # de esta serie y sigue con las demás.
-            errores += 1
-            print(f"ERROR {c['nombre']}: {e}", file=sys.stderr)
+    pendientes = list(consultas)   # series que todavía hay que bajar
+    token_malo = False
+    # Paso 5: una primera vuelta por todas las series y, para las que fallaron,
+    # hasta dos vueltas más (esperando 1 y 2 minutos antes de cada una).
+    for vuelta in range(len(ESPERAS_REINTENTO) + 1):
+        if vuelta > 0:
+            if not pendientes or token_malo:
+                break  # no queda nada pendiente, o el token no sirve: no tiene sentido reintentar
+            espera = ESPERAS_REINTENTO[vuelta - 1]
+            nombres = ", ".join(c["nombre"] for c in pendientes)
+            print(f"...   Reintento {vuelta} en {espera} s para: {nombres}")
+            time.sleep(espera)
+        fallaron = []
+        for c in pendientes:
+            try:
+                filas, variante = bajar(c, token)
+                anteriores = datasets.get(c["id"], {}).get("filas", [])
+                if anteriores and es_mas_vieja(filas, anteriores):
+                    # Protección: llegó más vieja que la que teníamos → se
+                    # descarta la nueva, se conserva la anterior y se avisa.
+                    print(f"ERROR {c['nombre']}: la API devolvió datos hasta {ultimo_periodo(filas)}, "
+                          f"más viejos que los que ya había (hasta {ultimo_periodo(anteriores)}). "
+                          "Se conservan los anteriores.", file=sys.stderr)
+                    fallaron.append(c)
+                    continue
+                # Si la bajó bien, reemplaza la versión anterior por la nueva.
+                datasets[c["id"]] = {"filas": filas, "at": ahora}
+                extra = f" (consulta alternativa {variante + 1})" if variante else ""
+                print(f"OK    {c['nombre']}: {len(filas)} filas{extra}")
+            except ErrorToken as e:
+                # Token rechazado: avisa y deja de intentar con el resto.
+                print(f"ERROR {e}. Generá un token nuevo en api.indec.gob.ar.", file=sys.stderr)
+                token_malo = True
+                fallaron.append(c)
+                break
+            except Exception as e:  # noqa: BLE001 - se informa y se sigue con las demás series
+                # Otro problema con esta serie: avisa, la deja para la próxima
+                # vuelta y sigue con las demás. Mientras tanto se conserva la
+                # versión anterior de esta serie.
+                print(f"ERROR {c['nombre']}: {e}", file=sys.stderr)
+                fallaron.append(c)
+        pendientes = fallaron
+    # Lo que siguió fallando después de todas las vueltas cuenta como error.
+    errores = len(pendientes)
     # Paso 6: arma el paquete final.
     # "ultimaOk" = la última vez que salió todo bien. Si hoy hubo errores,
     # mantiene la fecha anterior (la página lo usa para avisar que hay datos viejos).
